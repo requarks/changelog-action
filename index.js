@@ -54,6 +54,61 @@ function parseClosingRefs (message, owner, repo) {
   return refs
 }
 
+// Matches "KEYWORD GHSA-xxxx-xxxx-xxxx", "KEYWORD: GHSA-xxxx-xxxx-xxxx" and "KEYWORD <server>/owner/repo/security/advisories/GHSA-xxxx-xxxx-xxxx"
+const reClosingAdvisory = new RegExp(
+  '(?<![\\w/-])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \\t]+' +
+  `(?:${escapeRegExp(githubServerUrl)}/([\\w.-]+)/([\\w.-]+)/security/advisories/)?` +
+  '(GHSA(?:-[0-9a-z]{4}){3})(?![\\w-])',
+  'gi'
+)
+
+/**
+ * Extract GitHub security advisory IDs preceded by a closing keyword from a commit message
+ */
+function parseClosingAdvisories (message, owner, repo) {
+  const refs = []
+  for (const m of (message || '').matchAll(reClosingAdvisory)) {
+    const ghsaId = `GHSA-${m[3].slice(5).toLowerCase()}`
+    const key = ghsaId.toLowerCase()
+    if (!refs.some(r => r.key === key)) {
+      refs.push({ owner: m[1] || owner, repo: m[2] || repo, ghsaId, key })
+    }
+  }
+  return refs
+}
+
+/**
+ * Fetch a repository security advisory and its reporter.
+ * If the advisory cannot be fetched (unpublished, no access, typo...), it is returned without a reporter.
+ */
+async function fetchAdvisory (gh, ref) {
+  const advisory = {
+    key: ref.key,
+    ghsaId: ref.ghsaId,
+    url: `${githubServerUrl}/${ref.owner}/${ref.repo}/security/advisories/${ref.ghsaId}`,
+    reporter: null
+  }
+  try {
+    const { data } = await gh.rest.securityAdvisories.getRepositoryAdvisory({
+      owner: ref.owner,
+      repo: ref.repo,
+      ghsa_id: ref.ghsaId
+    })
+    // Prefer the accepted "reporter" credit, fallback to the advisory author
+    const reporterCredit = _.find(data.credits_detailed, c => c.type === 'reporter' && c.state === 'accepted' && _.get(c, 'user.login'))
+    const reporter = reporterCredit ? reporterCredit.user : data.author
+    if (data.html_url) {
+      advisory.url = data.html_url
+    }
+    if (_.get(reporter, 'login')) {
+      advisory.reporter = { login: reporter.login, url: reporter.html_url }
+    }
+    return { advisory, found: true }
+  } catch (err) {
+    return { advisory, found: false }
+  }
+}
+
 function buildRefKey (nameWithOwner, number) {
   return `${nameWithOwner}#${number}`.toLowerCase()
 }
@@ -377,6 +432,9 @@ async function main () {
   // -> Cache of resolved issue / discussion references (key => ref or null)
   const closingRefsCache = new Map()
 
+  // -> Cache of resolved security advisories (key => advisory)
+  const advisoriesCache = new Map()
+
   // -> Group commits by type
   for (const type of types) {
     const matchingCommits = commitsParsed.filter(c => type.types.includes(c.type))
@@ -505,6 +563,29 @@ async function main () {
           } else {
             changesFile.push(`  ${relIssuePrefixDecoration} *${relIssuePrefix} issue [${label}](${relIssue.url})*`)
             changesVar.push(`  ${relIssuePrefixDecoration} *${relIssuePrefix} issue ${label}*`)
+          }
+        }
+
+        // -> Security advisories referenced with a closing keyword in the commit message
+        const advisoryRefs = parseClosingAdvisories(commit.message, owner, repo)
+        for (const ref of advisoryRefs) {
+          let advisory = advisoriesCache.get(ref.key)
+          if (advisory === undefined) {
+            core.info(`Querying security advisory ${ref.ghsaId} referenced in commit ${commit.sha}...`)
+            await setTimeout(500) // Make sure we don't go over GitHub API rate limits
+            const result = await fetchAdvisory(gh, ref)
+            if (!result.found) {
+              core.info(`Couldn't fetch security advisory ${ref.ghsaId} (unpublished, inaccessible or invalid). Listing it without a reporter.`)
+            }
+            advisory = result.advisory
+            advisoriesCache.set(ref.key, advisory)
+          }
+          if (advisory.reporter) {
+            changesFile.push(`  ${relIssuePrefixDecoration} *${relIssuePrefix} [${advisory.ghsaId}](${advisory.url}) reported by [@${advisory.reporter.login}](${advisory.reporter.url})*`)
+            changesVar.push(`  ${relIssuePrefixDecoration} *${relIssuePrefix} [${advisory.ghsaId}](${advisory.url}) reported by @${advisory.reporter.login}*`)
+          } else {
+            changesFile.push(`  ${relIssuePrefixDecoration} *${relIssuePrefix} [${advisory.ghsaId}](${advisory.url})*`)
+            changesVar.push(`  ${relIssuePrefixDecoration} *${relIssuePrefix} [${advisory.ghsaId}](${advisory.url})*`)
           }
         }
       }
